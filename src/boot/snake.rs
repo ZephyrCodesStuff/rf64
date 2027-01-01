@@ -21,6 +21,7 @@
 use crate::buttons::cell_to_btn;
 use crate::led::{Color, TOTAL_LEDS};
 use crate::rng::next_rand;
+use avr_progmem::progmem;
 
 // ── Color palette ─────────────────────────────────────────────────────────────
 
@@ -45,7 +46,7 @@ enum Dir {
 
 // ── Layout & Hamiltonian cycle mapping ───────────────────────────────────────
 
-const POS_TO_CELL_LUT: [u8; 64] = {
+const POS_TO_CELL_INIT: [u8; 64] = {
     let mut lut = [0; 64];
     let mut pos = 0;
     while pos < 64 {
@@ -67,25 +68,30 @@ const POS_TO_CELL_LUT: [u8; 64] = {
     lut
 };
 
-const CELL_TO_POS_LUT: [u8; 64] = {
+const CELL_TO_POS_INIT: [u8; 64] = {
     let mut lut = [0; 64];
     let mut pos = 0;
     while pos < 64 {
-        lut[POS_TO_CELL_LUT[pos] as usize] = pos as u8;
+        lut[POS_TO_CELL_INIT[pos] as usize] = pos as u8;
         pos += 1;
     }
     lut
 };
 
+progmem! {
+    static progmem POS_TO_CELL_LUT: [u8; 64] = POS_TO_CELL_INIT;
+    static progmem CELL_TO_POS_LUT: [u8; 64] = CELL_TO_POS_INIT;
+}
+
 #[inline(always)]
-const fn pos_to_cell(pos: u8) -> (u8, u8) {
-    let val = POS_TO_CELL_LUT[(pos & 63) as usize];
+fn pos_to_cell(pos: u8) -> (u8, u8) {
+    let val = POS_TO_CELL_LUT.load_at((pos & 63) as usize);
     (val >> 3, val & 7)
 }
 
 #[inline(always)]
-const fn cell_to_pos(row: u8, col: u8) -> u8 {
-    CELL_TO_POS_LUT[(((row & 7) << 3) | (col & 7)) as usize]
+fn cell_to_pos(row: u8, col: u8) -> u8 {
+    CELL_TO_POS_LUT.load_at((((row & 7) << 3) | (col & 7)) as usize)
 }
 
 /// Forward distance between two positions along the Hamiltonian cycle (0–63).
@@ -96,7 +102,7 @@ const fn cycle_dist(from: u8, to: u8) -> u8 {
 
 /// Manhattan grid distance.
 #[inline(always)]
-const fn grid_dist(pos1: u8, pos2: u8) -> u8 {
+fn grid_dist(pos1: u8, pos2: u8) -> u8 {
     let (r1, c1) = pos_to_cell(pos1);
     let (r2, c2) = pos_to_cell(pos2);
     r1.abs_diff(r2) + c1.abs_diff(c2)
@@ -104,7 +110,7 @@ const fn grid_dist(pos1: u8, pos2: u8) -> u8 {
 
 /// Movement direction from `from_pos` to `to_pos`.
 #[inline(always)]
-const fn get_dir(from_pos: u8, to_pos: u8) -> Dir {
+fn get_dir(from_pos: u8, to_pos: u8) -> Dir {
     let (fr, fc) = pos_to_cell(from_pos);
     let (tr, tc) = pos_to_cell(to_pos);
 

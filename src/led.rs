@@ -597,3 +597,51 @@ pub fn send_checkerboard_direct(par_buf: &mut ParallelBitBuffer, color: Color) {
     // Display the frame
     latch_frame();
 }
+
+/// Display a panic indicator on the 8×8 grid without calling `usb::poll()`:
+/// - Rows 0..7 (bottom 7 rows): red checkerboard
+/// - Row 7 (top row): 8-bit `stage` code in binary (col 0 = MSB bit 7 .. col 7 = LSB bit 0),
+///   green = 1, off = 0.
+pub fn send_panic_pattern(
+    par_buf: &mut ParallelBitBuffer,
+    host_leds: &mut [Color; TOTAL_LEDS],
+    stage: u8,
+) {
+    let green = Color::new(0, 255, 0);
+
+    for row in 0..8u8 {
+        for col in 0..8u8 {
+            let btn = crate::buttons::cell_to_btn(row, col);
+            let color = if row == 7 {
+                let bit = 7 - col;
+                if (stage & (1u8 << bit)) != 0 {
+                    green
+                } else {
+                    Color::BLACK
+                }
+            } else if ((row + col) & 1) == 0 {
+                Color::RED
+            } else {
+                Color::BLACK
+            };
+            set_button_color(host_leds, btn, color);
+        }
+    }
+
+    #[cfg(feature = "dynamic-lighting")]
+    let scale = compute_safe_scale(host_leds);
+
+    #[cfg(feature = "dynamic-lighting")]
+    fill_parallel_buffer_into(par_buf, host_leds, LEDS_PER_STRAND, scale);
+    #[cfg(not(feature = "dynamic-lighting"))]
+    fill_parallel_buffer_into(par_buf, host_leds, LEDS_PER_STRAND);
+
+    send_portb_parallel(par_buf, (LEDS_PER_STRAND as u16) * 24);
+
+    #[cfg(feature = "dynamic-lighting")]
+    send_strand1(&host_leds[LEDS_PER_STRAND..LEDS_PER_STRAND * 2], scale);
+    #[cfg(not(feature = "dynamic-lighting"))]
+    send_strand1(&host_leds[LEDS_PER_STRAND..LEDS_PER_STRAND * 2]);
+
+    latch_frame();
+}

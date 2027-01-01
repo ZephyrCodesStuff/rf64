@@ -30,6 +30,18 @@ use gpio::LedPins;
 use led::{Color, DirtyPorts};
 use midi::io::MidiRx;
 
+/// Last reached firmware stage, displayed in binary on the top LED row (Row 7)
+/// if `#[panic_handler]` fires. Uses 1 byte of SRAM instead of keeping `Location`
+/// tables and `core::fmt` strings in AVR `.data`.
+static mut PANIC_STAGE: u8 = 0;
+
+#[inline(always)]
+fn set_panic_stage(stage: u8) {
+    unsafe {
+        core::ptr::write_volatile(&raw mut PANIC_STAGE, stage);
+    }
+}
+
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     // Ensure GPIO direction registers for LED strands are outputs (PB6, PB5, PB4, PC6).
@@ -44,10 +56,12 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
         );
     }
 
-    // Reuse the existing PAR_BUF static (768 bytes, already in BSS).
-    // send_checkerboard_direct uses zero additional stack for LED data.
+    // Reuse existing BSS statics (PAR_BUF + HOST_LEDS) — zero additional stack for LED data.
+    // Rows 0..7: red checkerboard; Row 7 (top) = 8-bit PANIC_STAGE in binary (green = 1, off = 0).
+    let stage = unsafe { core::ptr::read_volatile(&raw const PANIC_STAGE) };
     let par_buf = unsafe { &mut *core::ptr::addr_of_mut!(PAR_BUF) };
-    led::send_checkerboard_direct(par_buf, Color::RED);
+    let host_leds = unsafe { &mut *core::ptr::addr_of_mut!(HOST_LEDS) };
+    led::send_panic_pattern(par_buf, host_leds, stage);
 
     #[allow(clippy::empty_loop, reason = "panic handler should never return")]
     loop {
@@ -98,7 +112,11 @@ impl Board {
     }
 }
 
+/// Keep `setup()` out of `main()`'s stack frame so one-time init temporaries
+/// (USB builder, peripherals, initial button scan) are freed before the main loop.
+#[inline(never)]
 fn setup() -> Board {
+    set_panic_stage(1);
     // -------------------------------------------------------------------------
     // 0. Disable interrupts immediately! LUFA bootloader may leave them enabled,
     //    causing immediate resets or breaking WDT disable timing.
@@ -183,6 +201,7 @@ fn setup() -> Board {
     let is_keyboard_mode = usb::keyboard::keyboard_combo_held(initial_buttons);
 
     // Initialize 48MHz USB PLL and corresponding USB stack
+    set_panic_stage(2);
     usb::init_usb_pll();
 
     #[cfg(feature = "keyboard")]
@@ -241,6 +260,7 @@ fn main() -> ! {
     let mut dirty = DirtyPorts::NONE; // Which LED ports changed since the last render
 
     // Blackout the entire grid ONCE at boot to clear residual LEDs from a previous session
+    set_panic_stage(3);
     led::render_frame(par_buf, host_leds, DirtyPorts::ALL);
     let mut last_frame_tick = board.now_tick();
 
@@ -249,11 +269,13 @@ fn main() -> ! {
     // -------------------------------------------------------------------------
     loop {
         // ALWAYS poll the USB device so it can process setup packets and enumeration
+        set_panic_stage(4);
         usb::poll();
 
         let now_tick = board.now_tick();
 
         // A. Poll & drain incoming USB MIDI packets from DAW
+        set_panic_stage(5);
         #[cfg(feature = "instrumentation")]
         let midi_started_tick = now_tick;
         let midi = midi_rx.drain_stable_batch(
@@ -285,6 +307,7 @@ fn main() -> ! {
         dirty.mark(midi.dirty);
 
         // B. Button matrix scanning & time-debounced MIDI TX
+        set_panic_stage(6);
         let (pressed_edges, released_edges) =
             debouncer.update(board.button_matrix.read_raw(), now_tick);
         let button_activity = pressed_edges.any() || released_edges.any();
@@ -301,13 +324,17 @@ fn main() -> ! {
 
         // Advance idle timer and snake animation
         #[cfg(feature = "boot-anim")]
-        if idle_anim.tick(now_tick, host_leds) {
-            dirty = DirtyPorts::ALL;
+        {
+            set_panic_stage(7);
+            if idle_anim.tick(now_tick, host_leds) {
+                dirty = DirtyPorts::ALL;
+            }
         }
 
         // D. Power/Brightness Scaled Frame Transmission, capped near 300 FPS.
         // Multiple MIDI changes between slots collapse into the newest LED state.
         if !dirty.is_empty() && now_tick.wrapping_sub(last_frame_tick) >= LED_FRAME_INTERVAL_TICKS {
+            set_panic_stage(8);
             #[cfg(feature = "instrumentation")]
             let render_started_tick = board.now_tick();
             led::render_frame(par_buf, host_leds, dirty);
