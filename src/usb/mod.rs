@@ -31,13 +31,8 @@ pub const VID: u16 = 0x2580; // DJ TechTools
 pub const PID: u16 = 0x0008; // Midi Fighter 64
 
 static USB_META_MANUFACTURER: &str = "https://github.com/ZephyrCodesStuff/rf64";
-#[cfg(not(feature = "mystrix"))]
 static USB_META_PRODUCT: &str = "MIDI Fighter 67";
 static USB_META_SERIAL: &str = "0xDEADBEEF";
-
-/// Get it? Because the MIDI Fighter 64 is like as big as 5 of these combined?
-#[cfg(feature = "mystrix")]
-static USB_META_PRODUCT: &str = "Mystrix Pro Max";
 
 pub fn reset_usb_bus() {
     unsafe {

@@ -14,7 +14,6 @@ default = ["boot-anim", "apollo", "dynamic-lighting"]
 boot-anim = []
 keyboard = []
 apollo = []
-mystrix = []
 dynamic-lighting = []
 instrumentation = []
 
