@@ -40,20 +40,18 @@ pub fn check_bootloader_requested(p: &Peripherals) {
         w
     });
 
-    // Disable the Watchdog timer using the mandatory 2-step timed write sequence
-    p.WDT.wdtcsr().write(|w| {
-        w.wdce().set_bit();
-        w.wde().set_bit();
-
-        w
-    });
-
-    p.WDT.wdtcsr().write(|w| {
-        w.wdce().clear_bit();
-        w.wde().clear_bit();
-
-        w
-    });
+    // Disable the Watchdog timer using the mandatory 4-cycle timed write sequence.
+    // Inline asm guarantees the 4-cycle window is never broken at opt-level="z".
+    unsafe {
+        core::arch::asm!(
+            "wdr",
+            "sts 0x60, {unlock}",
+            "sts 0x60, {zero}",
+            unlock = in(reg) 0x18u8, // WDCE | WDE
+            zero   = in(reg) 0x00u8,
+            options(nomem, nostack)
+        );
+    }
 
     if wdt_was_reset && magic_boot_key == MAGIC_BOOT_KEY {
         unsafe {
@@ -82,21 +80,16 @@ pub fn request_bootloader(p: &Peripherals) -> ! {
     unsafe {
         core::ptr::write_volatile(&raw mut BOOT_KEY, MAGIC_BOOT_KEY);
 
-        // Open a 4-cycle window to modify the watchdog
-        p.WDT.wdtcsr().write(|w| {
-            w.wde().set_bit();
-            w.wdce().set_bit();
-
-            w
-        });
-
-        // Request a reset after 32k cycles (~250ms @ 16 MHz)
-        p.WDT.wdtcsr().write(|w| {
-            w.wde().set_bit();
-            w.wdpl().cycles_32k();
-
-            w
-        });
+        // Open a 4-cycle window and request a reset after 32k cycles (~250ms @ 16 MHz)
+        let _ = p;
+        core::arch::asm!(
+            "wdr",
+            "sts 0x60, {unlock}",
+            "sts 0x60, {cfg}",
+            unlock = in(reg) 0x18u8, // WDCE | WDE
+            cfg    = in(reg) 0x0Eu8, // WDE | WDP2 | WDP1 = 250ms timeout
+            options(nomem, nostack)
+        );
     }
 
     #[allow(clippy::empty_loop, reason = "wait for WDT to reset the MCU")]

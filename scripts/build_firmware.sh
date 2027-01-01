@@ -6,7 +6,7 @@ OUT_NAME="${OUT_NAME:-rf64}"
 # Check if --release flag is passed
 if [ "$1" = "--release" ]; then
     PROFILE_DIR="release"
-    cargo build --release --target avr-none "${@:2}"
+    cargo +nightly build --release --target avr-none "${@:2}"
 else
     PROFILE_DIR="debug"
     cargo build --target avr-none "${@:2}"

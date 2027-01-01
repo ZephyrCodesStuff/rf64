@@ -43,19 +43,19 @@ pub fn get_wdt_jitter_entropy(p: &Peripherals) -> u16 {
         seed = (seed << 4) ^ (count & 0x0F);
     }
 
-    // Disable Watchdog Timer using mandatory 2-step timed write sequence
-    p.WDT.wdtcsr().write(|w| {
-        w.wdce().set_bit();
-        w.wde().set_bit();
-
-        w
-    });
-    p.WDT.wdtcsr().write(|w| {
-        w.wdce().clear_bit();
-        w.wde().clear_bit();
-
-        w
-    });
+    // Disable Watchdog Timer using mandatory 4-cycle timed write sequence.
+    // Inline asm prevents opt-level="z" from inserting spills between writes.
+    let _ = p;
+    unsafe {
+        core::arch::asm!(
+            "wdr",
+            "sts 0x60, {unlock}",
+            "sts 0x60, {zero}",
+            unlock = in(reg) 0x18u8, // WDCE | WDE
+            zero   = in(reg) 0x00u8,
+            options(nomem, nostack)
+        );
+    }
 
     seed
 }

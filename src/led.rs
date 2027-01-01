@@ -18,12 +18,69 @@ pub const LEDS_PER_STRAND: usize = BUTTONS_PER_STRAND * LEDS_PER_BUTTON; // 32 L
 pub const NUM_STRANDS: usize = 4;
 pub const TOTAL_LEDS: usize = LEDS_PER_STRAND * NUM_STRANDS; // 128 LEDs total
 
-/// Max color units (R+G+B) across all 128 LEDs to keep power draw under ~450mA total.
-pub const SAFE_MAX_COLOR_SUM: u32 = 6200;
+/// Max color units (R+G+B) across all 128 LEDs to stay within the USB 500mA budget
+/// (matches DJTT's 2026 OFW budget of 4608 × 2 LEDs per button = 9216).
+pub const SAFE_MAX_COLOR_SUM: u32 = 9216;
 
-/// Max brightness for a single color channel (approx 30% of 255) to avoid blinding.
-#[cfg(feature = "dynamic-lighting")]
-pub const SAFE_MAX_PIXEL_COMPONENT: u8 = 76;
+/// Furthest dirty LED count (`0..=32`) per output port for lazy WS2812 redraws.
+///
+/// Because WS2812 strands are daisy-chained shift registers, updating up to LED `k`
+/// only requires shifting `k + 1` LEDs followed by the latch pulse; LEDs `k + 1..32`
+/// retain their previously latched colors untouched.
+///
+/// - `portb_len`: Strands 0 (PB6), 2 (PB5), and 3 (PB4) — driven in parallel.
+/// - `portc_len`: Strand 1 (PC6) — driven sequentially.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DirtyPorts {
+    portb_len: u8,
+    portc_len: u8,
+}
+
+impl DirtyPorts {
+    pub const NONE: Self = Self {
+        portb_len: 0,
+        portc_len: 0,
+    };
+    pub const ALL: Self = Self {
+        portb_len: LEDS_PER_STRAND as u8,
+        portc_len: LEDS_PER_STRAND as u8,
+    };
+
+    #[inline(always)]
+    pub const fn is_empty(self) -> bool {
+        self.portb_len == 0 && self.portc_len == 0
+    }
+
+    #[inline(always)]
+    pub const fn mark(&mut self, other: Self) {
+        if other.portb_len > self.portb_len {
+            self.portb_len = other.portb_len;
+        }
+        if other.portc_len > self.portc_len {
+            self.portc_len = other.portc_len;
+        }
+    }
+
+    /// Mark a single physical LED (`0..128`) as dirty, extending its port's transmit length.
+    #[inline(always)]
+    pub const fn mark_led(&mut self, led_idx: usize) {
+        let len = ((led_idx & (LEDS_PER_STRAND - 1)) + 1) as u8;
+        if (led_idx >> 5) == 1 {
+            if len > self.portc_len {
+                self.portc_len = len;
+            }
+        } else if len > self.portb_len {
+            self.portb_len = len;
+        }
+    }
+
+    /// Mark both LEDs of physical button `btn` (`0..64`) as dirty.
+    #[inline(always)]
+    pub const fn mark_button(&mut self, btn: usize) {
+        // Second LED of the button is always the furthest of the pair on the strand.
+        self.mark_led(btn * LEDS_PER_BUTTON + 1);
+    }
+}
 
 /// Represents an RGB color value (0–255 per channel).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -102,43 +159,25 @@ pub const fn set_button_color(host_leds: &mut [Color; TOTAL_LEDS], btn: usize, c
 
 pub const fn compute_power_scale(total_sum: u32) -> u16 {
     if total_sum > SAFE_MAX_COLOR_SUM {
-        49600u16 / (total_sum >> 5) as u16
+        // (9216 * 256) / total_sum == 36864 / (total_sum >> 6), keeping 16-bit division.
+        36864u16 / (total_sum >> 6) as u16
     } else {
         256
     }
 }
 
-/// Calculate dynamic power and brightness scale factor (0-256) across all LEDs.
+/// Calculate dynamic power scale factor (0-256) across all LEDs.
+/// Returns 256 (unscaled) whenever total draw stays within `SAFE_MAX_COLOR_SUM`,
+/// so lazy per-port redraws are never interrupted unless overcurrent protection engages.
 #[cfg(feature = "dynamic-lighting")]
+#[optimize(speed)]
 pub fn compute_safe_scale(host_leds: &[Color; TOTAL_LEDS]) -> u16 {
     let mut total_sum: u32 = 0;
-    let mut max_component: u8 = 0;
     for c in host_leds.iter() {
         total_sum += c.r as u32 + c.g as u32 + c.b as u32;
-        if c.r > max_component {
-            max_component = c.r;
-        }
-        if c.g > max_component {
-            max_component = c.g;
-        }
-        if c.b > max_component {
-            max_component = c.b;
-        }
     }
 
-    let power_scale = compute_power_scale(total_sum);
-
-    let bright_scale = if max_component > SAFE_MAX_PIXEL_COMPONENT {
-        (SAFE_MAX_PIXEL_COMPONENT as u16 * 256) / max_component as u16
-    } else {
-        256
-    };
-
-    if power_scale < bright_scale {
-        power_scale
-    } else {
-        bright_scale
-    }
+    compute_power_scale(total_sum)
 }
 
 // ── Parallel bit buffer ───────────────────────────────────────────────────────
@@ -217,14 +256,21 @@ fn pack_channel_into(b0: u8, b2: u8, b3: u8, dest: &mut [u8]) {
     pack_bit!(0x01, 7);
 }
 
+#[optimize(speed)]
 pub fn fill_parallel_buffer_into(
     buf: &mut ParallelBitBuffer,
     host_leds: &[Color; TOTAL_LEDS],
+    led_count: usize,
     #[cfg(feature = "dynamic-lighting")] scale: u16,
 ) {
     let mut idx = 0usize;
+    let count = if led_count > LEDS_PER_STRAND {
+        LEDS_PER_STRAND
+    } else {
+        led_count
+    };
 
-    for led_pos in 0..LEDS_PER_STRAND {
+    for led_pos in 0..count {
         #[cfg(feature = "dynamic-lighting")]
         let (c0, c2, c3) = if scale >= 256 {
             (
@@ -343,14 +389,19 @@ unsafe fn send_byte_pin<const PORT: u8, const PIN: u8>(byte: u8) {
     send_bit!(0);
 }
 
-#[inline(always)]
+#[inline(never)]
 pub unsafe fn send_byte_pc6(byte: u8) {
     unsafe { send_byte_pin::<PORTC_IO, 6>(byte) };
 }
 
 // ── LED Transmission Functions ───────────────────────────────────────────────
 
-/// Transmit strands 0 (PB6), 2 (PB5), and 3 (PB4) simultaneously in ~0.91 ms.
+/// Last applied dynamic power scale factor, so `render_frame` promotes to a full
+/// redraw only when global power scaling actually changes.
+#[cfg(feature = "dynamic-lighting")]
+static mut LAST_SCALE: u16 = 256;
+
+/// Transmit strands 0 (PB6), 2 (PB5), and 3 (PB4) simultaneously in ~0.91 ms (or less for partial frames).
 ///
 /// Reads from a pre-computed [`ParallelBitBuffer`] produced by
 /// [`fill_parallel_buffer_into`]. Three PORTB data lines are driven by a single
@@ -372,8 +423,11 @@ pub unsafe fn send_byte_pc6(byte: u8) {
 ///
 /// The `ld Z+` load is placed inside the T0H window so it serves as both
 /// a data fetch and a timing delay — zero wasted cycles.
-pub fn send_portb_parallel(buf: &ParallelBitBuffer) {
-    // Safety: buf.masks is a valid, initialised 768-byte array.
+pub fn send_portb_parallel(buf: &ParallelBitBuffer, bit_count: u16) {
+    if bit_count == 0 {
+        return;
+    }
+    // Safety: buf.masks is a valid, initialised 768-byte array and bit_count <= 768.
     // Z (r31:r30) is used as the auto-incrementing data pointer.
     // sbiw operates on the reg_iw pair chosen by the compiler for `cnt`.
     // options(nostack): we touch SRAM via `ld Z+` but not the stack.
@@ -400,7 +454,7 @@ pub fn send_portb_parallel(buf: &ParallelBitBuffer) {
             high = in(reg) 0x70u8,       // PB6 | PB5 | PB4 HIGH mask (constant)
             zero = in(reg) 0x00u8,       // ALL-LOW mask (constant)
             mid  = out(reg) _,           // scratch register for loaded mask
-            cnt  = inout(reg_iw) 768u16 => _, // 16-bit loop counter (sbiw-compatible pair)
+            cnt  = inout(reg_iw) bit_count => _, // 16-bit loop counter (sbiw-compatible pair)
             inout("Z") z_addr => _,      // Z = data pointer; modified by ld Z+
             options(nostack),
         );
@@ -409,8 +463,9 @@ pub fn send_portb_parallel(buf: &ParallelBitBuffer) {
 
 /// Transmit strand 1 (LEDs 32..63) on PC6. ~0.96 ms. Call `poll()` after.
 ///
-/// Accepts a slice of exactly [`LEDS_PER_STRAND`] (32) colours.
-/// Pass `&host_leds[LEDS_PER_STRAND..LEDS_PER_STRAND * 2]`.
+/// Accepts up to [`LEDS_PER_STRAND`] (32) colours.
+/// Pass `&host_leds[LEDS_PER_STRAND..LEDS_PER_STRAND + count]`.
+#[optimize(speed)]
 pub fn send_strand1(leds: &[Color], #[cfg(feature = "dynamic-lighting")] scale: u16) {
     unsafe {
         for color in leds {
@@ -433,31 +488,54 @@ pub fn latch_frame() {
 }
 
 /// Complete frame render pipeline: computes safe scaling (if enabled), fills parallel bit buffer,
-/// polls USB, transmits parallel PORTB strands, polls USB, transmits sequential PC6 strand,
-/// polls USB, and latches the frame.
-pub fn render_frame(par_buf: &mut ParallelBitBuffer, host_leds: &[Color; TOTAL_LEDS]) {
-    #[cfg(feature = "dynamic-lighting")]
-    let final_scale = compute_safe_scale(host_leds);
+/// polls USB, transmits only dirty ports (up to furthest dirty LED), polls USB, and latches.
+pub fn render_frame(
+    par_buf: &mut ParallelBitBuffer,
+    host_leds: &[Color; TOTAL_LEDS],
+    dirty: DirtyPorts,
+) {
+    if dirty.is_empty() {
+        return;
+    }
 
     #[cfg(feature = "dynamic-lighting")]
-    fill_parallel_buffer_into(par_buf, host_leds, final_scale);
-    #[cfg(not(feature = "dynamic-lighting"))]
-    fill_parallel_buffer_into(par_buf, host_leds);
+    let (final_scale, dirty) = {
+        let scale = compute_safe_scale(host_leds);
+        // SAFETY: single-threaded AVR firmware.
+        let prev = unsafe { core::ptr::read(&raw const LAST_SCALE) };
+        if scale != prev {
+            unsafe { core::ptr::write(&raw mut LAST_SCALE, scale) };
+            (scale, DirtyPorts::ALL)
+        } else {
+            (scale, dirty)
+        }
+    };
 
-    crate::usb::poll();
+    if dirty.portb_len > 0 {
+        let count = dirty.portb_len as usize;
+        #[cfg(feature = "dynamic-lighting")]
+        fill_parallel_buffer_into(par_buf, host_leds, count, final_scale);
+        #[cfg(not(feature = "dynamic-lighting"))]
+        fill_parallel_buffer_into(par_buf, host_leds, count);
 
-    send_portb_parallel(par_buf);
-    crate::usb::poll();
+        crate::usb::poll();
 
-    #[cfg(feature = "dynamic-lighting")]
-    send_strand1(
-        &host_leds[LEDS_PER_STRAND..LEDS_PER_STRAND * 2],
-        final_scale,
-    );
-    #[cfg(not(feature = "dynamic-lighting"))]
-    send_strand1(&host_leds[LEDS_PER_STRAND..LEDS_PER_STRAND * 2]);
+        send_portb_parallel(par_buf, (count as u16) * 24);
+        crate::usb::poll();
+    }
 
-    crate::usb::poll();
+    if dirty.portc_len > 0 {
+        let count = dirty.portc_len as usize;
+        #[cfg(feature = "dynamic-lighting")]
+        send_strand1(
+            &host_leds[LEDS_PER_STRAND..LEDS_PER_STRAND + count],
+            final_scale,
+        );
+        #[cfg(not(feature = "dynamic-lighting"))]
+        send_strand1(&host_leds[LEDS_PER_STRAND..LEDS_PER_STRAND + count]);
+
+        crate::usb::poll();
+    }
 
     latch_frame();
 }
@@ -502,7 +580,7 @@ pub fn send_checkerboard_direct(par_buf: &mut ParallelBitBuffer, color: Color) {
             }
         }
     }
-    send_portb_parallel(par_buf);
+    send_portb_parallel(par_buf, (LEDS_PER_STRAND as u16) * 24);
 
     // Send strand 1 (PC6) sequentially
     unsafe {

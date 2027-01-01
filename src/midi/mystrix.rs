@@ -4,7 +4,7 @@
 //! an XY address (`11..=88`) or a flat button index (`0..63`).
 
 use crate::buttons::cell_to_btn;
-use crate::led::{set_button_color, Color, TOTAL_LEDS};
+use crate::led::{Color, DirtyPorts, TOTAL_LEDS, set_button_color};
 
 /// Sub-state for parsing an in-flight Mystrix SysEx message.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,7 +22,7 @@ pub enum MystrixState {
 /// Each 4-byte chunk is `[idx, r6, g6, b6]` where the color components are
 /// 6-bit (0–63). `idx` is either an XY address (`11..=88`) or a flat button
 /// index (`0..63`), both of which are remapped to MF64 physical buttons.
-pub fn apply_leds(payload: &[u8], host_leds: &mut [Color; TOTAL_LEDS], modified: &mut bool) {
+pub fn apply_leds(payload: &[u8], host_leds: &mut [Color; TOTAL_LEDS], dirty: &mut DirtyPorts) {
     for chunk in payload.as_chunks::<4>().0 {
         let idx = chunk[0] as usize;
         let r6 = chunk[1] & 0x3F;
@@ -48,7 +48,7 @@ pub fn apply_leds(payload: &[u8], host_leds: &mut [Color; TOTAL_LEDS], modified:
             && btn < 64
         {
             set_button_color(host_leds, btn, Color::from_rgb6(r6, g6, b6));
-            *modified = true;
+            dirty.mark_button(btn);
         }
     }
 }

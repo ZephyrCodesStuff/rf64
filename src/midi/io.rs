@@ -10,6 +10,7 @@
 //!   - `NoteOff` fires immediately on the FIRST release edge (rising).
 //!   - Subsequent transitions within the debounce window are ignored.
 
+use crate::led::DirtyPorts;
 use usbd_midi::data::{
     byte::{from_traits::FromClamped, u7::U7},
     midi::{channel::Channel, message::Message, notes::Note},
@@ -95,7 +96,7 @@ pub struct MidiRx {
 }
 
 pub struct MidiBatch {
-    pub dirty: bool,
+    pub dirty: DirtyPorts,
     pub activity: bool,
     #[cfg(feature = "instrumentation")]
     pub packets: u16,
@@ -134,21 +135,21 @@ impl MidiRx {
         &mut self,
         host_leds: &mut [crate::led::Color; crate::led::TOTAL_LEDS],
         timer_tick: u16,
-    ) -> bool {
+    ) -> DirtyPorts {
         let now_ms = ((timer_tick >> 4) as u8) & 0x7F;
         if !self.note_off_clock_started {
             self.note_off_clock_ms = now_ms;
             self.note_off_clock_started = true;
-            return false;
+            return DirtyPorts::NONE;
         }
 
         let elapsed = now_ms.wrapping_sub(self.note_off_clock_ms) & 0x7F;
         if elapsed == 0 {
-            return false;
+            return DirtyPorts::NONE;
         }
         self.note_off_clock_ms = now_ms;
 
-        let mut dirty = false;
+        let mut dirty = DirtyPorts::NONE;
         for byte in 0..NOTE_OFF_BITMAP_BYTES {
             let expired = if elapsed >= NOTE_OFF_DELAY_MS {
                 let mask = self.note_off_stage0[byte] | self.note_off_stage1[byte];
@@ -167,7 +168,7 @@ impl MidiRx {
                 let led_index = byte * 8 + pending.trailing_zeros() as usize;
                 if host_leds[led_index] != crate::led::Color::BLACK {
                     host_leds[led_index] = crate::led::Color::BLACK;
-                    dirty = true;
+                    dirty.mark_led(led_index);
                 }
                 pending &= pending - 1;
             }
@@ -180,6 +181,7 @@ impl MidiRx {
     ///
     /// Updates `host_leds`, cancels `animating` if host data arrives, and returns
     /// Per-batch state and the number of USB-MIDI packets drained.
+    #[optimize(speed)]
     pub fn drain_stable_batch(
         &mut self,
         host_leds: &mut [crate::led::Color; crate::led::TOTAL_LEDS],
@@ -190,7 +192,7 @@ impl MidiRx {
         #[cfg(not(feature = "apollo"))] _sysex_parser_opt: Option<&mut ()>,
         mut read_timer_tick: impl FnMut() -> u16,
     ) -> MidiBatch {
-        let mut dirty = false;
+        let mut dirty = DirtyPorts::NONE;
         let mut activity = false;
         #[cfg(feature = "instrumentation")]
         let mut packets = 0u16;
@@ -219,15 +221,16 @@ impl MidiRx {
                     #[cfg(feature = "apollo")]
                     {
                         if let Some(sysex_parser) = sysex_parser_opt.as_deref_mut() {
-                            let modified = sysex_parser.process_packet(&packet, host_leds);
-                            if modified {
+                            let sysex_dirty = sysex_parser.process_packet(&packet, host_leds);
+                            if !sysex_dirty.is_empty() {
                                 activity = true;
-                                dirty = true;
+                                dirty.mark(sysex_dirty);
                                 if *animating {
                                     *animating = false; // Stop animation if host sends data
                                     host_leds.fill(crate::led::Color::BLACK);
                                     self.note_off_stage0.fill(0);
                                     self.note_off_stage1.fill(0);
+                                    dirty = DirtyPorts::ALL;
                                 }
                             }
                         }
@@ -246,7 +249,7 @@ impl MidiRx {
                         host_leds.fill(crate::led::Color::BLACK);
                         self.note_off_stage0.fill(0);
                         self.note_off_stage1.fill(0);
-                        dirty = true;
+                        dirty = DirtyPorts::ALL;
                     }
                 }
 
@@ -254,16 +257,18 @@ impl MidiRx {
                 if is_cc && note == 123 {
                     self.note_off_stage0.fill(0);
                     self.note_off_stage1.fill(0);
-                    for led in host_leds.iter_mut() {
+                    for (led_idx, led) in host_leds.iter_mut().enumerate() {
                         if *led != crate::led::Color::BLACK {
                             *led = crate::led::Color::BLACK;
-                            dirty = true;
+                            dirty.mark_led(led_idx);
                         }
                     }
                 } else if (is_on || is_off) && (MIDI_BASENOTE..(MIDI_BASENOTE + 64)).contains(&note)
                 {
-                    // Only process LED updates on supported MIDI Fighter channels (Ch 3, 4, 5 => index 2, 3, 4)
-                    let is_supported_channel = matches!(channel, 2..=4);
+                    // Process LED updates on supported MIDI Fighter channels:
+                    // - Ch 3, 4, 5 (wire 2, 3, 4): standard MF64 / Ableton (both / LED 0 / LED 1)
+                    // - Ch 6, 7, 8 (wire 5, 6, 7): MIDI Manager default MF64 mapping (both / LED 0 / LED 1)
+                    let is_supported_channel = matches!(channel, 2..=7);
                     if is_supported_channel {
                         let btn = (note - MIDI_BASENOTE) as usize;
 
@@ -272,7 +277,7 @@ impl MidiRx {
                             let color =
                                 crate::midi::palette::ABLETON_COLORS.load_at(velocity as usize);
                             match channel {
-                                2 => {
+                                2 | 5 => {
                                     self.cancel_note_off(base_led);
                                     self.cancel_note_off(base_led + 1);
                                     if host_leds[base_led] != color
@@ -280,21 +285,21 @@ impl MidiRx {
                                     {
                                         host_leds[base_led] = color;
                                         host_leds[base_led + 1] = color;
-                                        dirty = true;
+                                        dirty.mark_button(btn);
                                     }
                                 }
-                                3 => {
+                                3 | 6 => {
                                     self.cancel_note_off(base_led);
                                     if host_leds[base_led] != color {
                                         host_leds[base_led] = color;
-                                        dirty = true;
+                                        dirty.mark_led(base_led);
                                     }
                                 }
-                                4 => {
+                                4 | 7 => {
                                     self.cancel_note_off(base_led + 1);
                                     if host_leds[base_led + 1] != color {
                                         host_leds[base_led + 1] = color;
-                                        dirty = true;
+                                        dirty.mark_led(base_led + 1);
                                     }
                                 }
                                 _ => {}
@@ -303,14 +308,14 @@ impl MidiRx {
                             // Match OFW: defer clearing briefly so a replacement NoteOn
                             // for the same LED can cancel a transient NoteOff.
                             let now_tick = read_timer_tick();
-                            dirty |= self.advance_note_offs(host_leds, now_tick);
+                            dirty.mark(self.advance_note_offs(host_leds, now_tick));
                             match channel {
-                                2 => {
+                                2 | 5 => {
                                     self.schedule_note_off(base_led);
                                     self.schedule_note_off(base_led + 1);
                                 }
-                                3 => self.schedule_note_off(base_led),
-                                4 => self.schedule_note_off(base_led + 1),
+                                3 | 6 => self.schedule_note_off(base_led),
+                                4 | 7 => self.schedule_note_off(base_led + 1),
                                 _ => {}
                             }
                         }
@@ -331,7 +336,7 @@ impl MidiRx {
             }
         }
 
-        dirty |= self.advance_note_offs(host_leds, read_timer_tick());
+        dirty.mark(self.advance_note_offs(host_leds, read_timer_tick()));
         MidiBatch {
             dirty,
             activity,

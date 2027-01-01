@@ -27,7 +27,7 @@ mod rng;
 
 use buttons::{ButtonMatrix, Debouncer};
 use gpio::LedPins;
-use led::Color;
+use led::{Color, DirtyPorts};
 use midi::io::MidiRx;
 
 #[panic_handler]
@@ -112,15 +112,27 @@ fn setup() -> Board {
     // -------------------------------------------------------------------------
     boot::bootloader::check_bootloader_requested(&dp);
 
-    // Set clock to max speed (16 MHz)
-    // Datasheet specifies this to use the same mechanism as WDT: enable then set within next 4 clock cycles
-    dp.CPU.clkpr().write(|w| w.clkpce().set_bit());
-    dp.CPU.clkpr().write(|w| w.clkps().val_0x00());
+    // Set clock to max speed (16 MHz) using atomic 4-cycle timed write sequence
+    // (inline asm prevents opt-level="z" from inserting spills between writes).
+    unsafe {
+        core::arch::asm!(
+            "sts 0x61, {enable}",
+            "sts 0x61, {div1}",
+            enable = in(reg) 0b1000_0000_u8, // CLKPCE
+            div1   = in(reg) 0_u8,           // division factor 1 (16 MHz)
+            options(nomem, nostack)
+        );
+    }
 
-    // Disable JTAG to free GPIO ports C and F
-    // Doing this twice is _intended_: it is a datasheet security measure against glitches
-    dp.JTAG.mcucr().write(|w| w.jtd().set_bit());
-    dp.JTAG.mcucr().write(|w| w.jtd().set_bit());
+    // Disable JTAG to free GPIO ports C and F using atomic 4-cycle timed write sequence
+    unsafe {
+        core::arch::asm!(
+            "sts 0x55, {jtd}",
+            "sts 0x55, {jtd}",
+            jtd = in(reg) 0b1000_0000_u8, // JTD (bit 7)
+            options(nomem, nostack)
+        );
+    }
 
     // -------------------------------------------------------------------------
     // 2. Initialize HAL peripherals, button matrix & LED driver
@@ -226,10 +238,10 @@ fn main() -> ! {
         );
     }
 
-    let mut dirty = false; // Whether the LED buffer has changed since the last render
+    let mut dirty = DirtyPorts::NONE; // Which LED ports changed since the last render
 
     // Blackout the entire grid ONCE at boot to clear residual LEDs from a previous session
-    led::render_frame(par_buf, host_leds);
+    led::render_frame(par_buf, host_leds, DirtyPorts::ALL);
     let mut last_frame_tick = board.now_tick();
 
     // -------------------------------------------------------------------------
@@ -270,7 +282,7 @@ fn main() -> ! {
         }
 
         // Midi dirty
-        dirty |= midi.dirty;
+        dirty.mark(midi.dirty);
 
         // B. Button matrix scanning & time-debounced MIDI TX
         let (pressed_edges, released_edges) =
@@ -284,21 +296,21 @@ fn main() -> ! {
         // Reset idle timer and stop boot animation if physical button or MIDI received
         #[cfg(feature = "boot-anim")]
         if (midi.activity || button_activity) && idle_anim.notify_activity(host_leds) {
-            dirty = true;
+            dirty = DirtyPorts::ALL;
         }
 
         // Advance idle timer and snake animation
         #[cfg(feature = "boot-anim")]
         if idle_anim.tick(now_tick, host_leds) {
-            dirty = true;
+            dirty = DirtyPorts::ALL;
         }
 
         // D. Power/Brightness Scaled Frame Transmission, capped near 300 FPS.
         // Multiple MIDI changes between slots collapse into the newest LED state.
-        if dirty && now_tick.wrapping_sub(last_frame_tick) >= LED_FRAME_INTERVAL_TICKS {
+        if !dirty.is_empty() && now_tick.wrapping_sub(last_frame_tick) >= LED_FRAME_INTERVAL_TICKS {
             #[cfg(feature = "instrumentation")]
             let render_started_tick = board.now_tick();
-            led::render_frame(par_buf, host_leds);
+            led::render_frame(par_buf, host_leds, dirty);
             #[cfg(feature = "instrumentation")]
             {
                 let elapsed = board.now_tick().wrapping_sub(render_started_tick);
@@ -310,7 +322,7 @@ fn main() -> ! {
                     },
                 );
             }
-            dirty = false;
+            dirty = DirtyPorts::NONE;
             last_frame_tick = now_tick;
         }
 

@@ -8,7 +8,7 @@ pub use usb::{build_keyboard_report, send_report};
 
 use atmega_hal::pac::TC1;
 use crate::buttons::{ButtonMask, ButtonMatrix, Debouncer};
-use crate::led::{self, Color, ParallelBitBuffer, TOTAL_LEDS};
+use crate::led::{self, Color, DirtyPorts, ParallelBitBuffer, TOTAL_LEDS};
 
 /// Returns `true` if button 2 (3rd button, bit 2) is held at startup (triggers Keyboard mode).
 pub const fn keyboard_combo_held(key_state: ButtonMask) -> bool {
@@ -30,7 +30,7 @@ pub fn run_keyboard_mode(
         let color = get_button_color(btn, false, false);
         led::set_button_color(host_leds, btn, color);
     }
-    led::render_frame(par_buf, host_leds);
+    led::render_frame(par_buf, host_leds, DirtyPorts::ALL);
 
     let mut prev_report = [0u8; 8];
 
@@ -57,12 +57,16 @@ pub fn run_keyboard_mode(
 
             // Full category color when pressed, dim category color when unpressed
             // Colors change dynamically based on active layer!
+            let mut kb_dirty = DirtyPorts::NONE;
             for btn in 0..64 {
                 let is_pressed = debouncer.state.is_set(btn);
                 let color = get_button_color(btn, is_pressed, is_fn_pressed);
-                led::set_button_color(host_leds, btn, color);
+                if host_leds[btn * 2] != color || host_leds[btn * 2 + 1] != color {
+                    led::set_button_color(host_leds, btn, color);
+                    kb_dirty.mark_button(btn);
+                }
             }
-            led::render_frame(par_buf, host_leds);
+            led::render_frame(par_buf, host_leds, kb_dirty);
         }
     }
 }

@@ -1,6 +1,6 @@
 //! SysEx Parser for high-speed commands and device identification.
 
-use crate::led::{Color, TOTAL_LEDS};
+use crate::led::{Color, DirtyPorts, TOTAL_LEDS};
 use crate::midi::fastled;
 #[cfg(feature = "mystrix")]
 use crate::midi::mystrix::MystrixState;
@@ -40,24 +40,24 @@ impl SysExParser {
     }
 
     /// Process a raw 4-byte USB MIDI Event Packet containing SysEx data.
-    /// Returns `true` if the LED state was modified and requires a redraw.
+    /// Returns which LED ports were modified and require a redraw.
     pub fn process_packet(
         &mut self,
         packet: &[u8; 4],
         host_leds: &mut [Color; TOTAL_LEDS],
-    ) -> bool {
+    ) -> DirtyPorts {
         let cin = packet[0] & 0x0F;
-        let mut modified = false;
+        let mut dirty = DirtyPorts::NONE;
 
         match cin {
             0x4 => self.handle_3sc(packet),
-            0x5 => self.handle_end(packet, 1, host_leds, &mut modified),
-            0x6 => self.handle_end(packet, 2, host_leds, &mut modified),
-            0x7 => self.handle_end(packet, 3, host_leds, &mut modified),
+            0x5 => self.handle_end(packet, 1, host_leds, &mut dirty),
+            0x6 => self.handle_end(packet, 2, host_leds, &mut dirty),
+            0x7 => self.handle_end(packet, 3, host_leds, &mut dirty),
             _ => {}
         }
 
-        modified
+        dirty
     }
 
     fn handle_3sc(&mut self, packet: &[u8; 4]) {
@@ -143,13 +143,12 @@ impl SysExParser {
         packet: &[u8; 4],
         valid_bytes: usize,
         host_leds: &mut [Color; TOTAL_LEDS],
-        modified: &mut bool,
+        dirty: &mut DirtyPorts,
     ) {
         // Single-packet shorthand: F0 6E F7 = clear all LEDs
         if self.state == State::Begin {
             if valid_bytes == 3 && packet[1] == 0xF0 && packet[2] == 0x6E {
-                fastled::fastrgb_clear(host_leds);
-                *modified = true;
+                dirty.mark(fastled::fastrgb_clear(host_leds));
             }
             return;
         }
@@ -208,7 +207,7 @@ impl SysExParser {
         }
 
         if self.state != State::Invalid {
-            self.dispatch(host_leds, modified);
+            self.dispatch(host_leds, dirty);
         }
 
         self.state = State::Begin;
@@ -224,7 +223,7 @@ impl SysExParser {
         }
     }
 
-    fn dispatch(&self, host_leds: &mut [Color; TOTAL_LEDS], modified: &mut bool) {
+    fn dispatch(&self, host_leds: &mut [Color; TOTAL_LEDS], dirty: &mut DirtyPorts) {
         let payload = &self.buffer[0..self.length.saturating_sub(1)]; // Exclude trailing F7
 
         match self.state {
@@ -252,16 +251,14 @@ impl SysExParser {
                 }
             }
             State::List6F => {
-                fastled::fastrgb_list(payload, host_leds);
-                *modified = true;
+                dirty.mark(fastled::fastrgb_list(payload, host_leds));
             }
             State::Compressed5F => {
-                fastled::fastrgb_decompress(payload, host_leds);
-                *modified = true;
+                dirty.mark(fastled::fastrgb_decompress(payload, host_leds));
             }
             #[cfg(feature = "mystrix")]
             State::Mystrix(MystrixState::Data) => {
-                crate::midi::mystrix::apply_leds(payload, host_leds, modified);
+                crate::midi::mystrix::apply_leds(payload, host_leds, dirty);
             }
             _ => {}
         }
